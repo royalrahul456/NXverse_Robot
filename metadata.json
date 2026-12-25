@@ -1,0 +1,6 @@
+{
+  "name": "X-VERSE NITRO v.04",
+  "description": "AI-Powered Pokémon GO Showcase & Marketplace Studio for HD Collages, Verified AI Descriptions, and Marketplace Listings",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
