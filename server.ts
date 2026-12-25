@@ -6,6 +6,7 @@ import { GoogleGenAI } from '@google/genai';
 import dotenv from 'dotenv';
 import sharp from 'sharp';
 import { execFileSync } from 'child_process';
+import { Pool } from 'pg';
 
 dotenv.config();
 
@@ -167,6 +168,215 @@ export interface ActivationKey {
 const DATA_DIR = path.join(process.cwd(), 'data');
 const KEYS_FILE = path.join(DATA_DIR, 'keys.json');
 const USERS_FILE = path.join(DATA_DIR, 'users.json');
+const DATABASE_URL = (process.env.DATABASE_URL || '').trim();
+
+let pgPool: Pool | null = null;
+let pgReady = false;
+let pgSyncChain: Promise<void> = Promise.resolve();
+
+interface StoreSnapshot {
+  keys: ActivationKey[];
+  users: UserDB;
+}
+
+function normalizePgConnectionString(rawUrl: string): { connectionString: string; isLocal: boolean } {
+  try {
+    const parsed = new URL(rawUrl);
+    const isLocal = parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1';
+    if (!isLocal) {
+      const sslMode = parsed.searchParams.get('sslmode');
+      if (sslMode === 'require' || sslMode === 'prefer' || sslMode === 'verify-ca') {
+        parsed.searchParams.set('sslmode', 'verify-full');
+      }
+    }
+    return { connectionString: parsed.toString(), isLocal };
+  } catch {
+    const isLocal = rawUrl.includes('localhost') || rawUrl.includes('127.0.0.1');
+    return { connectionString: rawUrl, isLocal };
+  }
+}
+
+async function flushSnapshotToPostgres(snapshot: StoreSnapshot, attempt = 0): Promise<void> {
+  if (!pgPool) return;
+  let client;
+  try {
+    client = await pgPool.connect();
+    await client.query('BEGIN');
+
+    for (const k of snapshot.keys) {
+      await client.query(
+        `INSERT INTO activation_keys (id, key_code, status, duration_days, data, updated_at)
+         VALUES ($1, $2, $3, $4, $5::jsonb, NOW())
+         ON CONFLICT (id) DO UPDATE SET
+           key_code = EXCLUDED.key_code,
+           status = EXCLUDED.status,
+           duration_days = EXCLUDED.duration_days,
+           data = EXCLUDED.data,
+           updated_at = NOW()`,
+        [k.id, k.keyCode, k.status, k.durationDays, JSON.stringify(k)]
+      );
+    }
+
+    const userEntries = Object.entries(snapshot.users);
+    const userIds = userEntries.map(([id]) => id);
+    for (const [id, u] of userEntries) {
+      await client.query(
+        `INSERT INTO bot_users (id, telegram_id, username, has_active_key, data, updated_at)
+         VALUES ($1, $2, $3, $4, $5::jsonb, NOW())
+         ON CONFLICT (id) DO UPDATE SET
+           telegram_id = EXCLUDED.telegram_id,
+           username = EXCLUDED.username,
+           has_active_key = EXCLUDED.has_active_key,
+           data = EXCLUDED.data,
+           updated_at = NOW()`,
+        [id, u.telegramId || id, u.username || null, !!u.hasActiveKey, JSON.stringify(u)]
+      );
+    }
+
+    if (userIds.length > 0) {
+      await client.query(`DELETE FROM bot_users WHERE NOT (id = ANY($1::text[]))`, [userIds]);
+    }
+
+    await client.query('COMMIT');
+  } catch (err: any) {
+    if (client) {
+      try {
+        await client.query('ROLLBACK');
+      } catch {}
+    }
+    if (attempt < 1) {
+      if (client) {
+        client.release();
+        client = undefined;
+      }
+      await new Promise((r) => setTimeout(r, 750));
+      return flushSnapshotToPostgres(snapshot, attempt + 1);
+    }
+    console.error('❌ Failed to sync store to Postgres:', err?.message || err);
+  } finally {
+    if (client) client.release();
+  }
+}
+
+function enqueuePostgresSync() {
+  if (!pgReady || !pgPool) return;
+  const snapshot: StoreSnapshot = {
+    keys: JSON.parse(JSON.stringify(keysDB)),
+    users: JSON.parse(JSON.stringify(usersDB)),
+  };
+  pgSyncChain = pgSyncChain
+    .then(() => flushSnapshotToPostgres(snapshot))
+    .catch((err) => {
+      console.error('❌ Postgres sync queue error:', err?.message || err);
+    });
+}
+
+async function initPostgresStore(): Promise<void> {
+  if (!DATABASE_URL) {
+    console.log('ℹ️ DATABASE_URL not set — using local JSON persistence in data/.');
+    return;
+  }
+
+  const { connectionString, isLocal } = normalizePgConnectionString(DATABASE_URL);
+  pgPool = new Pool({
+    connectionString,
+    ssl: isLocal ? undefined : { rejectUnauthorized: true },
+    connectionTimeoutMillis: 15000,
+    idleTimeoutMillis: 30000,
+    max: 5,
+  });
+
+  // Prevent unhandled errors when serverless Postgres (e.g. Neon) closes idle connections
+  pgPool.on('error', (err) => {
+    console.warn('⚠️ Postgres idle client notice:', err?.message || err);
+  });
+
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      await pgPool.query(`
+        CREATE TABLE IF NOT EXISTS activation_keys (
+          id TEXT PRIMARY KEY,
+          key_code TEXT UNIQUE NOT NULL,
+          status TEXT NOT NULL,
+          duration_days INTEGER NOT NULL,
+          data JSONB NOT NULL,
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+      `);
+      await pgPool.query(`
+        CREATE TABLE IF NOT EXISTS bot_users (
+          id TEXT PRIMARY KEY,
+          telegram_id TEXT,
+          username TEXT,
+          has_active_key BOOLEAN NOT NULL DEFAULT FALSE,
+          data JSONB NOT NULL,
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+      `);
+
+      const keysRes = await pgPool.query(
+        `SELECT data FROM activation_keys ORDER BY (data->>'createdAt') DESC NULLS LAST, id DESC`
+      );
+      const usersRes = await pgPool.query(`SELECT id, data FROM bot_users`);
+
+      const hadKeys = keysRes.rows.length > 0;
+      const hadUsers = usersRes.rows.length > 0;
+
+      if (hadKeys) {
+        keysDB.length = 0;
+        keysDB.push(...keysRes.rows.map((r) => r.data));
+      }
+
+      if (hadUsers) {
+        for (const existingKey of Object.keys(usersDB)) {
+          delete usersDB[existingKey];
+        }
+        for (const r of usersRes.rows) {
+          usersDB[r.id] = r.data;
+        }
+      }
+
+      pgReady = true;
+
+      for (const u of Object.values(usersDB)) {
+        reconcileUserWithActiveKeys(u);
+      }
+      checkAndExpireKeys();
+
+      if (!hadKeys || !hadUsers) {
+        await flushSnapshotToPostgres({
+          keys: JSON.parse(JSON.stringify(keysDB)),
+          users: JSON.parse(JSON.stringify(usersDB)),
+        });
+      }
+
+      if (!fs.existsSync(DATA_DIR)) {
+        fs.mkdirSync(DATA_DIR, { recursive: true });
+      }
+      atomicWriteJson(KEYS_FILE, keysDB);
+      atomicWriteJson(USERS_FILE, usersDB);
+      console.log(
+        `✅ Postgres connected — ${keysDB.length} key(s) and ${Object.keys(usersDB).length} user(s) ready${!hadKeys || !hadUsers ? ' (initial seed saved)' : ''}.`
+      );
+      return;
+    } catch (err: any) {
+      console.warn(`⚠️ Postgres init attempt ${attempt}/3 failed:`, err?.message || err);
+      if (attempt < 3) {
+        await new Promise((r) => setTimeout(r, 1000 * attempt));
+      }
+    }
+  }
+
+  console.error('❌ CRITICAL: Could not connect to Postgres after 3 attempts. Keys/users will NOT persist across redeploys until DATABASE_URL connects.');
+}
+
+async function shutdownPostgresGracefully() {
+  if (!pgPool) return;
+  try {
+    await pgSyncChain;
+    await pgPool.end();
+  } catch {}
+}
 
 const keysDB: ActivationKey[] = [];
 
@@ -291,6 +501,7 @@ function saveStoreToDisk() {
   } catch (e) {
     console.error('Failed to save store to disk:', e);
   }
+  enqueuePostgresSync();
 }
 
 function loadStoreFromDisk() {
@@ -1133,17 +1344,21 @@ function getOrCreateTelegramUser(fromId: string, username?: string, firstName?: 
       };
     }
     usersDB[cleanFromId] = user;
+    saveStoreToDisk();
   } else {
     // User already exists — merge any uncollected credits from pending username transfer
+    let mergedPending = false;
     if (pendingUser && pendingUserKey) {
       if (pendingUser.credits > 0) {
         user.credits += pendingUser.credits;
       }
       delete usersDB[pendingUserKey];
+      mergedPending = true;
     }
     user.lastActiveAt = new Date().toISOString();
     if (cleanUsername) user.username = cleanUsername;
     if (firstName) user.displayName = firstName;
+    if (mergedPending) saveStoreToDisk();
   }
 
   return user;
@@ -2541,7 +2756,7 @@ app.post('/api/telegram/command', async (req, res) => {
   if (text === '/start') {
     const displayName = (user.displayName || user.username || 'Trainer').toUpperCase();
     return res.json({
-      reply: `👋 ⚡ Welcome <b>${displayName}</b> ⚡!\n\n🎁 💎 <b>X-VERSE NITRO SHOWCASE BOT</b> 💎 🎁\n\nI turn your Pokémon GO screenshots into Ultra-HD lossless collages + high-converting, zero-asterisk descriptions with rich emojis.\n\n✨ <b>Access Status:</b> <b>100% Free & Unlimited Lifetime Access ������</b>\n🛡️ <b>Coins/Credits:</b> Zero required — No recharge, no tokens, no paywalls!\n\nTap <b>New Showcase 🚀</b> to begin, or send <code>/help</code> for the full guide.`,
+      reply: `👋 ⚡ Welcome <b>${displayName}</b> ⚡!\n\n🎁 💎 <b>X-VERSE NITRO SHOWCASE BOT</b> 💎 🎁\n\nI turn your Pokémon GO screenshots into Ultra-HD lossless collages + high-converting, zero-asterisk descriptions with rich emojis.\n\n✨ <b>Access Status:</b> <b>100% Free & Unlimited Lifetime Access ������</b>\n🛡️ <b>Coins/Credits:</b> Zero required — No recharge, no tokens, no paywalls!\n\nTap <b>New Showcase 🚀</b> to begin, or send <code>/help</code> for the full guide.`,
     });
   }
 
@@ -5988,6 +6203,8 @@ app.post('/api/telegram/webhook', async (req, res) => {
 // VITE INTEGRATION
 // -----------------------------------------------------------------------------
 async function startServer() {
+  await initPostgresStore();
+
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
       server: { middlewareMode: true },
@@ -6008,6 +6225,13 @@ async function startServer() {
     initTelegramBot().catch((err) => {
       console.error('Error during initTelegramBot:', err.message);
     });
+  });
+}
+
+for (const signal of ['SIGTERM', 'SIGINT'] as const) {
+  process.on(signal, async () => {
+    await shutdownPostgresGracefully();
+    process.exit(0);
   });
 }
 
